@@ -5,6 +5,8 @@ SCRIPT_COMMIT="3f0291391dbb1fbc27229b2543aad4ce778b0d72"
 
 ffbuild_enabled() {
     (( $(ffbuild_ffver) > 701 )) || return -1
+    # this openapv follows FFmpeg master's oapvm_create() API, which n9.0.2 predates
+    (( $(ffbuild_ffver) != 900 )) || return -1
     return 0
 }
 
