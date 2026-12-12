@@ -17,6 +17,7 @@ ffbuild_depends() {
     echo opencl
     echo pulseaudio
     echo vmaf
+    echo pelorus
     echo x11
     echo vulkan
     echo amf
