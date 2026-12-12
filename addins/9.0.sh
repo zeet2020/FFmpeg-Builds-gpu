@@ -1,2 +1,3 @@
 #!/bin/bash
-GIT_BRANCH="release/9.0"
+# The patch stack in patches/ffmpeg targets this exact tag.
+GIT_BRANCH="n9.0.2"

@@ -1,0 +1,2108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lusoris <lusoris@pm.me>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH 45/71] feat(deband): add vf_pelorus_deband_vulkan (smart
+ deband, Vulkan)
+
+Psychovisual deband modeled on flash3kyuu_deband (f3kdb): the vf_deband.c
+flat-test (4-tap rotated reference sampling, per-plane threshold,
+average-or-keep) extended with TPDF/blue-noise grain injection, a
+local-variance detail-protection mask, and a soft blend. Runs zero-copy in
+VRAM as a pre-encode pass for a hardware encoder.
+
+AVOptions: range, thry/thrc, grainy/grainc, softness, detail,
+sample (column/square/row/square_rot), blur (average/allrefs),
+dither (none/bayer8/bluenoise), dynamic, protect, planes, meta.
+
+When meta=1 the filter links libpelorus and attaches a Pelorus interop blob
+(AV_FRAME_DATA_SEI_UNREGISTERED, UUID-keyed) so a downstream vmafx
+vf_libvmaf* can perceptually weight its score and avoid double-counting.
+Requires libpelorus >= 0.2.0 (pkg-config) when the filter is enabled.
+
+ADR: docs/adr/0104-ffmpeg-patch-stack.md
+Research: docs/research/0101-smart-deband.md
+---
+ configure                                   |   3 +
+ libavfilter/Makefile                        |   1 +
+ libavfilter/allfilters.c                    |   1 +
+ libavfilter/pelorus_drm_modifier.h          | 193 +++++++
+ libavfilter/pelorus_sidedata.h              | 169 ++++++
+ libavfilter/pelorus_sidedata_attach.h       |  98 ++++
+ libavfilter/pelorus_vulkan_input.h          | 144 +++++
+ libavfilter/pelorus_vulkan_pool.h           | 576 ++++++++++++++++++++
+ libavfilter/pelorus_vulkan_sample.h         | 100 ++++
+ libavfilter/vf_pelorus_deband_vulkan.c      | 476 ++++++++++++++++
+ libavfilter/vulkan/Makefile                 |   1 +
+ libavfilter/vulkan/pelorus_deband.comp.glsl | 204 +++++++
+ 12 files changed, 1966 insertions(+)
+ create mode 100644 libavfilter/pelorus_drm_modifier.h
+ create mode 100644 libavfilter/pelorus_sidedata.h
+ create mode 100644 libavfilter/pelorus_sidedata_attach.h
+ create mode 100644 libavfilter/pelorus_vulkan_input.h
+ create mode 100644 libavfilter/pelorus_vulkan_pool.h
+ create mode 100644 libavfilter/pelorus_vulkan_sample.h
+ create mode 100644 libavfilter/vf_pelorus_deband_vulkan.c
+ create mode 100644 libavfilter/vulkan/pelorus_deband.comp.glsl
+
+diff --git a/configure b/configure
+index 0ebe83a..f1c8967 100755
+--- a/configure
++++ b/configure
+@@ -4241,6 +4241,7 @@ overlay_qsv_filter_deps="libmfx"
+ overlay_qsv_filter_select="qsvvpp"
+ overlay_vaapi_filter_deps="vaapi VAProcPipelineCaps_blend_flags"
+ overlay_vulkan_filter_deps="vulkan spirv_compiler"
++pelorus_deband_vulkan_filter_deps="vulkan spirv_compiler"
+ owdenoise_filter_deps="gpl"
+ pad_opencl_filter_deps="opencl"
+ pan_filter_deps="swresample"
+@@ -7463,6 +7464,8 @@ enabled libv4l2           && require_pkg_config libv4l2 libv4l2 libv4l2.h v4l2_i
+ enabled libvidstab        && require_pkg_config libvidstab "vidstab >= 0.98" vid.stab/libvidstab.h vsMotionDetectInit
+ enabled libvmaf           && require_pkg_config libvmaf "libvmaf >= 2.0.0" libvmaf.h vmaf_init
+ enabled libvmaf           && check_pkg_config libvmaf_cuda "libvmaf >= 2.0.0" libvmaf_cuda.h vmaf_cuda_state_init
++pelorus_deband_vulkan_filter_extralibs="libpelorus_extralibs"
++enabled pelorus_deband_vulkan_filter && require_pkg_config libpelorus "libpelorus >= 0.2.0" pelorus/interop.h pel_blob_pack
+ enabled libvo_amrwbenc    && { check_pkg_config libvo_amrwbenc vo-amrwbenc vo-amrwbenc/enc_if.h E_IF_init ||
+                                require libvo_amrwbenc vo-amrwbenc/enc_if.h E_IF_init -lvo-amrwbenc; }
+ enabled libvorbis         && require_pkg_config libvorbis vorbis vorbis/codec.h vorbis_info_init &&
+diff --git a/libavfilter/Makefile b/libavfilter/Makefile
+index 1903562..1ed64ae 100644
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -441,6 +441,7 @@ OBJS-$(CONFIG_PAD_CUDA_FILTER)               += vf_pad_cuda.o vf_pad_cuda.ptx.o
+ OBJS-$(CONFIG_PAD_OPENCL_FILTER)             += vf_pad_opencl.o opencl.o opencl/pad.o
+ OBJS-$(CONFIG_PALETTEGEN_FILTER)             += vf_palettegen.o palette.o
+ OBJS-$(CONFIG_PALETTEUSE_FILTER)             += vf_paletteuse.o framesync.o palette.o
++OBJS-$(CONFIG_PELORUS_DEBAND_VULKAN_FILTER)  += vf_pelorus_deband_vulkan.o vulkan.o vulkan_filter.o
+ OBJS-$(CONFIG_PERMS_FILTER)                  += f_perms.o
+ OBJS-$(CONFIG_PERSPECTIVE_FILTER)            += vf_perspective.o
+ OBJS-$(CONFIG_PHASE_FILTER)                  += vf_phase.o
+diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+index 5ecf9a8..d1b2435 100644
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -410,6 +410,7 @@ extern const FFFilter ff_vf_pad_cuda;
+ extern const FFFilter ff_vf_pad_opencl;
+ extern const FFFilter ff_vf_palettegen;
+ extern const FFFilter ff_vf_paletteuse;
++extern const FFFilter ff_vf_pelorus_deband_vulkan;
+ extern const FFFilter ff_vf_perms;
+ extern const FFFilter ff_vf_perspective;
+ extern const FFFilter ff_vf_phase;
+diff --git a/libavfilter/pelorus_drm_modifier.h b/libavfilter/pelorus_drm_modifier.h
+new file mode 100644
+index 0000000..96bb60c
+--- /dev/null
++++ b/libavfilter/pelorus_drm_modifier.h
+@@ -0,0 +1,193 @@
++/*
++ * Copyright 2026 Lusoris
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the
++ * Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
++ * License for more details.
++ */
++
++/*
++ * DRM format modifier selection for Pelorus Vulkan output pools (issue #103,
++ * ADR-0184). Plain C with no libav* and no Vulkan dependency:
++ * pelorus_vulkan_pool.h feeds it the driver's modifier list, and Pelorus's fast
++ * suite tests it directly (ffmpeg-patches/test/drm_modifier_test.c).
++ *
++ * Rule. A modifier is a candidate when the Vulkan driver reports, for the
++ * pool's exact image parameters, storage-image support on every plane view
++ * format and DMA-BUF export (the caller sets `usable`), and when it has no
++ * auxiliary memory plane: its memory plane count equals the format's plane
++ * count. FFmpeg n9.0.2's Vulkan to DRM export describes one memory plane per
++ * format plane (hwcontext_vulkan.c vulkan_map_to_drm), so a compression
++ * modifier with metadata planes would be exported wrongly.
++ *
++ * The candidates are intersected with the modifiers the consumer imports: the
++ * filter's `drm_modifiers` list, or every candidate when the list is empty.
++ * The driver picks from the intersection, in driver order. An empty
++ * intersection falls back to DRM_FORMAT_MOD_LINEAR when LINEAR is usable, and
++ * the caller logs that substitution by name. Nothing usable at all is an
++ * error: the pool is never silently allocated with OPTIMAL tiling.
++ */
++
++#ifndef AVFILTER_PELORUS_DRM_MODIFIER_H
++#define AVFILTER_PELORUS_DRM_MODIFIER_H
++
++#include <errno.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#define PEL_DRM_MOD_LINEAR 0x0000000000000000ULL
++/* DRM_FORMAT_MOD_INVALID: fourcc_mod_code(NONE, DRM_FORMAT_RESERVED) */
++#define PEL_DRM_MOD_INVALID 0x00ffffffffffffffULL
++/* Bound of every modifier list handled here (driver lists hold < 16). */
++#define PEL_DRM_MOD_MAX 64
++/* Longest name pel_drm_mod_name() writes, terminator included. */
++#define PEL_DRM_MOD_NAME_SIZE 64
++
++typedef struct PelDrmModCandidate {
++    uint64_t modifier;
++    uint32_t mem_planes; /* VkDrmFormatModifierPropertiesEXT plane count */
++    int usable;          /* storage on every view format + DMA-BUF export */
++} PelDrmModCandidate;
++
++typedef struct PelDrmModChoice {
++    uint64_t modifiers[PEL_DRM_MOD_MAX];
++    int nb_modifiers;
++    int linear_fallback; /* intersection empty, LINEAR substituted */
++} PelDrmModChoice;
++
++/* Parse a '|'- or space-separated list of modifiers (hex with 0x, octal with
++ * 0, or decimal). Returns the count, or -1 on a malformed token, on
++ * DRM_FORMAT_MOD_INVALID, or on more than `max` entries; then *bad (when not
++ * NULL) points at the offending token. NULL or an empty string is an empty
++ * list. */
++static inline int pel_drm_mod_parse_list(const char *str, uint64_t *out, int max, const char **bad)
++{
++    int n = 0;
++
++    if (bad)
++        *bad = NULL;
++    if (!str)
++        return 0;
++    for (int guard = 0; guard <= 4 * PEL_DRM_MOD_MAX; guard++) {
++        char *end = NULL;
++        unsigned long long value = 0;
++
++        while (*str == '|' || *str == ' ')
++            str++;
++        if (!*str)
++            return n;
++        errno = 0;
++        if (*str >= '0' && *str <= '9' && n < max)
++            value = strtoull(str, &end, 0);
++        if (!end || errno || end == str || (*end && *end != '|' && *end != ' ') ||
++            value == PEL_DRM_MOD_INVALID)
++            break;
++        out[n++] = value;
++        str = end;
++    }
++    if (bad)
++        *bad = str;
++    return -1;
++}
++
++static inline const char *pel_drm_mod_intel_name(uint64_t code)
++{
++    static const char *const names[] = {
++        NULL,
++        "I915_FORMAT_MOD_X_TILED",
++        "I915_FORMAT_MOD_Y_TILED",
++        "I915_FORMAT_MOD_Yf_TILED",
++        "I915_FORMAT_MOD_Y_TILED_CCS",
++        "I915_FORMAT_MOD_Yf_TILED_CCS",
++        "I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS",
++        "I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS",
++        "I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC",
++        "I915_FORMAT_MOD_4_TILED",
++        "I915_FORMAT_MOD_4_TILED_DG2_RC_CCS",
++        "I915_FORMAT_MOD_4_TILED_DG2_MC_CCS",
++        "I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC",
++        "I915_FORMAT_MOD_4_TILED_MTL_RC_CCS",
++        "I915_FORMAT_MOD_4_TILED_MTL_MC_CCS",
++        "I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC",
++        "I915_FORMAT_MOD_4_TILED_LNL_CCS",
++        "I915_FORMAT_MOD_4_TILED_BMG_CCS",
++    };
++
++    return code < sizeof(names) / sizeof(names[0]) ? names[code] : NULL;
++}
++
++/* Write a readable name for `mod` into buf (at least PEL_DRM_MOD_NAME_SIZE
++ * bytes) and return buf. Names follow drm_fourcc.h; AMD modifiers name their
++ * tile version, swizzle mode and DCC bit; others name their vendor. */
++static inline const char *pel_drm_mod_name(uint64_t mod, char *buf, size_t size)
++{
++    const unsigned vendor = (unsigned)(mod >> 56);
++    const uint64_t code = mod & 0x00ffffffffffffffULL;
++    const char *intel = vendor == 0x01 ? pel_drm_mod_intel_name(code) : NULL;
++
++    if (mod == PEL_DRM_MOD_LINEAR)
++        (void)snprintf(buf, size, "DRM_FORMAT_MOD_LINEAR");
++    else if (mod == PEL_DRM_MOD_INVALID)
++        (void)snprintf(buf, size, "DRM_FORMAT_MOD_INVALID");
++    else if (intel)
++        (void)snprintf(buf, size, "%s", intel);
++    else if (vendor == 0x02)
++        (void)snprintf(buf, size, "AMD_FMT_MOD(tile_version=%u,tile=%u,dcc=%u)",
++                       (unsigned)(code & 0xff), (unsigned)((code >> 8) & 0x1f),
++                       (unsigned)((code >> 13) & 0x1));
++    else
++        (void)snprintf(buf, size, "vendor 0x%02x modifier", vendor);
++    return buf;
++}
++
++static inline int pel_drm_mod_listed(uint64_t mod, const uint64_t *list, int nb)
++{
++    for (int i = 0; i < nb && i < PEL_DRM_MOD_MAX; i++)
++        if (list[i] == mod)
++            return 1;
++    return 0;
++}
++
++/* Choose the pool's modifier list (see the rule above). `consumer` may be
++ * NULL with nb_consumer 0 (no list given). Returns 0 with `out` filled, or -1
++ * when neither a candidate nor DRM_FORMAT_MOD_LINEAR is usable. */
++static inline int pel_drm_mod_choose(const PelDrmModCandidate *cand, int nb_cand,
++                                     uint32_t format_planes, const uint64_t *consumer,
++                                     int nb_consumer, PelDrmModChoice *out)
++{
++    int linear_usable = 0;
++
++    out->nb_modifiers = 0;
++    out->linear_fallback = 0;
++    for (int i = 0; i < nb_cand && i < PEL_DRM_MOD_MAX; i++) {
++        const PelDrmModCandidate *c = &cand[i];
++
++        if (!c->usable || c->mem_planes != format_planes)
++            continue;
++        if (c->modifier == PEL_DRM_MOD_LINEAR)
++            linear_usable = 1;
++        if (nb_consumer > 0 && !pel_drm_mod_listed(c->modifier, consumer, nb_consumer))
++            continue;
++        out->modifiers[out->nb_modifiers++] = c->modifier;
++    }
++    if (out->nb_modifiers > 0)
++        return 0;
++    if (!linear_usable)
++        return -1;
++    out->modifiers[0] = PEL_DRM_MOD_LINEAR;
++    out->nb_modifiers = 1;
++    out->linear_fallback = 1;
++    return 0;
++}
++
++#endif /* AVFILTER_PELORUS_DRM_MODIFIER_H */
+diff --git a/libavfilter/pelorus_sidedata.h b/libavfilter/pelorus_sidedata.h
+new file mode 100644
+index 0000000..93c45ad
+--- /dev/null
++++ b/libavfilter/pelorus_sidedata.h
+@@ -0,0 +1,169 @@
++/*
++ * Copyright 2026 Lusoris
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the
++ * Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
++ * License for more details.
++ */
++
++/*
++ * Shared consumer-side lookup of Pelorus interop sections on an AVFrame.
++ *
++ * Every Pelorus producer APPENDS its own AV_FRAME_DATA_SEI_UNREGISTERED entry
++ * (av_frame_new_side_data_from_buf, n9.0.2 libavutil/side_data.c, never merges
++ * or replaces), so a frame that passed through a chain of producers carries one
++ * blob per producer. A consumer must scan all entries instead of taking the
++ * first one, which av_frame_get_side_data() returns.
++ *
++ * Precedence: entries are scanned newest first (highest index = attached
++ * last); the newest valid Pelorus blob that contains the requested section
++ * wins. A section's grid description (PelorusSideData.grid_cols/rows) belongs
++ * to the blob that carries it, so callers read it from the returned entry.
++ *
++ * Kept as a private static-inline helper rather than a libpelorus API so the
++ * public interop ABI (vendored byte-for-byte by vmafx) does not change.
++ */
++
++#ifndef AVFILTER_PELORUS_SIDEDATA_H
++#define AVFILTER_PELORUS_SIDEDATA_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "libavutil/frame.h"
++
++#include <pelorus/interop.h>
++
++/* True when the readable size `got` (R4: min(producer, consumer-known)) covers
++ * field `f` of section struct `T`. An older, shorter producer section must be
++ * checked per field before any read. */
++#define PEL_SD_FIELD_OK(got, T, f) ((got) >= offsetof(T, f) + sizeof(((const T *)0)->f))
++
++/* Newest Pelorus SEI_UNREGISTERED entry carrying `sec`; NULL if none. On
++ * success *out_ptr / *out_size receive the section pointer and the number of
++ * bytes the consumer may read (see PEL_SD_FIELD_OK). */
++static inline const AVFrameSideData *pelorus_sd_find_section(const AVFrame *frame,
++                                                             enum pel_section sec,
++                                                             size_t consumer_known_size,
++                                                             const void **out_ptr, size_t *out_size)
++{
++    int i;
++
++    if (!frame)
++        return NULL;
++    for (i = frame->nb_side_data - 1; i >= 0; i--) {
++        const AVFrameSideData *sd = frame->side_data[i];
++        const void *p = NULL;
++        size_t got = 0;
++
++        if (!sd || sd->type != AV_FRAME_DATA_SEI_UNREGISTERED || !sd->data)
++            continue;
++        if (pel_blob_find_section(sd->data, sd->size, sec, consumer_known_size, &p, &got) ==
++                PEL_OK &&
++            p != NULL) {
++            *out_ptr = p;
++            *out_size = got;
++            return sd;
++        }
++    }
++    return NULL;
++}
++
++/* Block-edge range of vf_pelorus_mc's `bsize` option (8..PEL_MC_BLOCK_DIM). */
++#define PEL_SD_MC_BSIZE_MIN 8
++#define PEL_SD_MC_BSIZE_MAX 32
++/* vf_pelorus_mc's `bsize` default; assumed only when the grid is ambiguous. */
++#define PEL_SD_MC_BSIZE_DEFAULT 16
++
++/*
++ * Recover the motion-grid cell pitch (the producer's block edge, luma pixels)
++ * from the frame size and the grid the blob describes. The producer lays the
++ * grid out as cols = ceil(W / b), rows = ceil(H / b) (vf_pelorus_mc_vulkan.c).
++ *
++ * ABI 1.3: PelorusMotionSection carries no block-size field, so the pitch is
++ * the integer b in [MIN, MAX] that reproduces BOTH dimensions exactly. ceil(W /
++ * cols) is NOT equivalent: e.g. W=100, b=32 gives 4 cols but ceil(100/4)=25.
++ *
++ * ABI 1.4: the producer names the edge in block_size_log2. Callers use
++ * pelorus_mc_block_pitch(), which prefers the named edge and comes back here
++ * only for a 1.3 section, a 0 value, or a libpelorus whose headers predate 1.4.
++ *
++ * Returns 1 and sets *pitch when exactly one b fits. When several fit (small
++ * frames: 96x64 with a 6x4 grid fits b = 16..19) and vf_pelorus_mc's default
++ * block edge is one of them, returns 2 and sets *pitch to that default: the
++ * common configuration keeps motion compensation, and the caller must say it
++ * assumed the default. Returns 0 when none fits (grid is not an mc grid of
++ * this frame) or the ambiguity excludes the default; a wrong pick would
++ * misaddress cells, so the caller must not run motion compensation then.
++ */
++static inline int pelorus_mc_cell_pitch(int width, int height, int cols, int rows, int *pitch)
++{
++    int b, found = 0, pick = 0, has_default = 0;
++
++    if (width <= 0 || height <= 0 || cols <= 0 || rows <= 0)
++        return 0;
++    for (b = PEL_SD_MC_BSIZE_MIN; b <= PEL_SD_MC_BSIZE_MAX; b++) {
++        if ((width + b - 1) / b == cols && (height + b - 1) / b == rows) {
++            found++;
++            pick = b;
++            has_default |= b == PEL_SD_MC_BSIZE_DEFAULT;
++        }
++    }
++    if (found == 1) {
++        *pitch = pick;
++        return 1;
++    }
++    if (found > 1 && has_default) {
++        *pitch = PEL_SD_MC_BSIZE_DEFAULT;
++        return 2;
++    }
++    return 0;
++}
++
++/*
++ * The motion-grid cell pitch of a PEL_SEC_MOTION section `mo` whose readable
++ * size is `got`. An ABI 1.4 producer names its block edge in block_size_log2
++ * (#218). When `got` covers that field and it is non-zero, the pitch is
++ * 1 << block_size_log2: it must lie in [MIN, MAX] and reproduce the grid, or the
++ * section contradicts itself and 0 is returned. An ABI 1.3 section (`got` ends
++ * before the field, detected by size, not by value) or a 0 ("not reported",
++ * e.g. bsize=12) falls back to pelorus_mc_cell_pitch() and returns its result.
++ * Built against libpelorus headers older than ABI 1.4 (PELORUS_ABI_MINOR < 4)
++ * it always takes the inference. Returns 1 for an exact pitch, 2 for the
++ * assumed default, 0 for none.
++ */
++static inline int pelorus_mc_block_pitch(const PelorusMotionSection *mo, size_t got, int width,
++                                         int height, int cols, int rows, int *pitch)
++{
++#if PELORUS_ABI_MINOR >= 4
++    int b;
++
++    if (!mo || !PEL_SD_FIELD_OK(got, PelorusMotionSection, block_size_log2) ||
++        mo->block_size_log2 == 0)
++        return pelorus_mc_cell_pitch(width, height, cols, rows, pitch);
++    if (mo->block_size_log2 > 5)
++        return 0;
++    b = 1 << mo->block_size_log2;
++    if (b < PEL_SD_MC_BSIZE_MIN || b > PEL_SD_MC_BSIZE_MAX || width <= 0 || height <= 0 ||
++        (width + b - 1) / b != cols || (height + b - 1) / b != rows)
++        return 0;
++    *pitch = b;
++    return 1;
++#else
++    /* libpelorus headers older than ABI 1.4 (the pkg-config probe accepts
++     * >= 0.2.0): the struct has no block_size_log2, so infer the edge. */
++    (void)mo;
++    (void)got;
++    return pelorus_mc_cell_pitch(width, height, cols, rows, pitch);
++#endif
++}
++
++#endif /* AVFILTER_PELORUS_SIDEDATA_H */
+diff --git a/libavfilter/pelorus_sidedata_attach.h b/libavfilter/pelorus_sidedata_attach.h
+new file mode 100644
+index 0000000..5bf6050
+--- /dev/null
++++ b/libavfilter/pelorus_sidedata_attach.h
+@@ -0,0 +1,98 @@
++/*
++ * Copyright 2026 Lusoris
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the
++ * Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
++ * License for more details.
++ */
++
++/*
++ * Shared producer-side attach of a Pelorus interop blob to an AVFrame, the
++ * writer half of pelorus_sidedata.h. Every producer packs its sections with
++ * pel_blob_pack() and APPENDS the blob as its own
++ * AV_FRAME_DATA_SEI_UNREGISTERED entry; the AVBufferRef frees it through
++ * pel_blob_free(), the allocator that made it.
++ *
++ * Kept apart from pelorus_sidedata.h so the consumer header stays free of
++ * buffer and pixdesc dependencies (its fast-suite test compiles it against a
++ * stub libavutil/frame.h), and kept private static-inline so the public
++ * interop ABI does not change.
++ */
++
++#ifndef AVFILTER_PELORUS_SIDEDATA_ATTACH_H
++#define AVFILTER_PELORUS_SIDEDATA_ATTACH_H
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "libavutil/buffer.h"
++#include "libavutil/error.h"
++#include "libavutil/frame.h"
++#include "libavutil/pixdesc.h"
++
++#include <pelorus/interop.h>
++
++/* AVBufferRef free callback for a pel_blob_pack() allocation. */
++static inline void pel_sd_free(void *opaque, uint8_t *data)
++{
++    (void)opaque;
++    pel_blob_free(data);
++}
++
++/* Zero `meta`, then fill the frame PTS, the bit depth and plane layout of
++ * `fmt` and the producer FourCC. Grid fields stay 0 for the caller. */
++static inline void pel_sidedata_init_meta(PelorusSideData *meta, const AVFrame *frame,
++                                          enum AVPixelFormat fmt, uint32_t producer_id)
++{
++    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(fmt);
++
++    memset(meta, 0, sizeof(*meta));
++    meta->frame_pts = (uint64_t)frame->pts;
++    meta->bit_depth = d ? (uint8_t)d->comp[0].depth : 0;
++    meta->plane_layout = (d && d->log2_chroma_w == 0 && d->log2_chroma_h == 0) ?
++                             PEL_LAYOUT_444 :
++                             ((d && d->log2_chroma_h == 0) ? PEL_LAYOUT_422 : PEL_LAYOUT_420);
++    meta->producer_id = producer_id;
++}
++
++/* Append `blob` (from pel_blob_pack()) to `frame` as a new
++ * AV_FRAME_DATA_SEI_UNREGISTERED entry. Takes ownership of `blob` whether it
++ * succeeds or fails. Returns 0 or AVERROR(ENOMEM). */
++static inline int pel_sidedata_attach_blob(AVFrame *frame, uint8_t *blob, size_t len)
++{
++    AVBufferRef *buf = av_buffer_create(blob, len, pel_sd_free, NULL, 0);
++
++    if (!buf) {
++        pel_blob_free(blob);
++        return AVERROR(ENOMEM);
++    }
++    if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_SEI_UNREGISTERED, buf)) {
++        av_buffer_unref(&buf);
++        return AVERROR(ENOMEM);
++    }
++    return 0;
++}
++
++/* Pack `n_secs` sections under `meta` and append the blob to `frame`.
++ * Returns 0 or AVERROR(ENOMEM). */
++static inline int pel_sidedata_pack_and_attach(AVFrame *frame, const PelorusSideData *meta,
++                                               const PelorusPackSection *secs, int n_secs)
++{
++    uint8_t *blob = NULL;
++    size_t len = 0;
++
++    if (pel_blob_pack(meta, secs, n_secs, &blob, &len) != PEL_OK || !blob)
++        return AVERROR(ENOMEM);
++    return pel_sidedata_attach_blob(frame, blob, len);
++}
++
++#endif /* AVFILTER_PELORUS_SIDEDATA_ATTACH_H */
+diff --git a/libavfilter/pelorus_vulkan_input.h b/libavfilter/pelorus_vulkan_input.h
+new file mode 100644
+index 0000000..573458d
+--- /dev/null
++++ b/libavfilter/pelorus_vulkan_input.h
+@@ -0,0 +1,144 @@
++/*
++ * Copyright 2026 Lusoris
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the
++ * Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
++ * License for more details.
++ */
++
++/* Input checks shared by the Pelorus Vulkan filters (#188): input the filter
++ * cannot process correctly is refused with a message that names the reason,
++ * never processed into wrong output. */
++
++#ifndef AVFILTER_PELORUS_VULKAN_INPUT_H
++#define AVFILTER_PELORUS_VULKAN_INPUT_H
++
++#include "libavutil/bprint.h"
++#include "libavutil/error.h"
++#include "libavutil/frame.h"
++#include "libavutil/hwcontext.h"
++#include "libavutil/log.h"
++#include "libavutil/pixdesc.h"
++
++#include "avfilter.h"
++#include "filters.h"
++#include "vulkan_filter.h"
++
++/* Spatial filters read neighbouring rows, which in an interlaced frame belong
++ * to the other field, so their output would mix two instants. */
++static inline int pel_vk_refuse_interlaced(AVFilterContext *ctx, const AVFrame *in)
++{
++    if (!(in->flags & AV_FRAME_FLAG_INTERLACED))
++        return 0;
++    av_log(ctx, AV_LOG_ERROR,
++           "%s: interlaced input (AV_FRAME_FLAG_INTERLACED) is not supported; "
++           "deinterlace first, or mark progressive frames with setfield=prog\n",
++           ctx->filter->name);
++    return AVERROR(EINVAL);
++}
++
++/* Software layouts behind AV_PIX_FMT_VULKAN that every Pelorus Vulkan filter
++ * is checked on (vulkan-format-matrix.sh): planar and semi-planar YUV at
++ * 4:2:0, 4:2:2 and 4:4:4, 8, 10, 12 and 16 bits, plus yuva420p, whose alpha
++ * plane passes through unless the planes mask selects it.  The Vulkan
++ * hwcontext offers no 9- or 14-bit YUV layout, so none is listed. */
++#define PEL_VK_YUV_FORMATS                                                              \
++    AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10, AV_PIX_FMT_YUV420P12, AV_PIX_FMT_YUV420P16, \
++    AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUV422P12, AV_PIX_FMT_YUV422P16, \
++    AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P10, AV_PIX_FMT_YUV444P12, AV_PIX_FMT_YUV444P16, \
++    AV_PIX_FMT_NV12, AV_PIX_FMT_P010, AV_PIX_FMT_P012, AV_PIX_FMT_P016,                   \
++    AV_PIX_FMT_NV16, AV_PIX_FMT_P210, AV_PIX_FMT_P212, AV_PIX_FMT_P216,                   \
++    AV_PIX_FMT_NV24, AV_PIX_FMT_P410, AV_PIX_FMT_P412, AV_PIX_FMT_P416,                   \
++    AV_PIX_FMT_YUVA420P
++
++/* Refuse a software layout outside `allowed` (terminated by AV_PIX_FMT_NONE)
++ * by name.  The sample-domain helper maps an unknown layout to scale 1.0, so
++ * processing it would give wrong output without any error. */
++static inline int pel_vk_check_input_format(AVFilterLink *inlink, const enum AVPixelFormat *allowed)
++{
++    AVFilterContext *ctx = inlink->dst;
++    FilterLink *l = ff_filter_link(inlink);
++    const AVHWFramesContext *frames;
++    enum AVPixelFormat sw;
++    const char *name;
++    AVBPrint list;
++    int i;
++
++    if (!l->hw_frames_ctx)
++        return 0; /* ff_vk_filter_config_input reports the missing context */
++    frames = (const AVHWFramesContext *)l->hw_frames_ctx->data;
++    sw = frames->sw_format;
++    for (i = 0; allowed[i] != AV_PIX_FMT_NONE; i++)
++        if (allowed[i] == sw)
++            return 0;
++
++    av_bprint_init(&list, 0, AV_BPRINT_SIZE_AUTOMATIC);
++    for (i = 0; allowed[i] != AV_PIX_FMT_NONE; i++)
++        av_bprintf(&list, "%s%s", i ? " " : "", av_get_pix_fmt_name(allowed[i]));
++    name = av_get_pix_fmt_name(sw);
++    av_log(ctx, AV_LOG_ERROR, "%s: input format %s is not supported; supported: %s\n",
++           ctx->filter->name, name ? name : "unknown", list.str);
++    av_bprint_finalize(&list, NULL);
++    return AVERROR(EINVAL);
++}
++
++/* config_props for filters checked on YUV layouts only. */
++static inline int pel_vk_config_input_yuv(AVFilterLink *inlink)
++{
++    static const enum AVPixelFormat allowed[] = {PEL_VK_YUV_FORMATS, AV_PIX_FMT_NONE};
++    int err = pel_vk_check_input_format(inlink, allowed);
++
++    return err < 0 ? err : ff_vk_filter_config_input(inlink);
++}
++
++/* config_props for scalar filters that also keep the G/B/A lanes of packed
++ * 8-bit RGBA intact (the matrix RGBA lane-preservation rows). */
++static inline int pel_vk_config_input_yuv_rgba(AVFilterLink *inlink)
++{
++    static const enum AVPixelFormat allowed[] = {PEL_VK_YUV_FORMATS, AV_PIX_FMT_RGBA,
++                                                 AV_PIX_FMT_NONE};
++    int err = pel_vk_check_input_format(inlink, allowed);
++
++    return err < 0 ? err : ff_vk_filter_config_input(inlink);
++}
++
++/* Specialization constants 16-19: frame width, frame height and the chroma
++ * shifts of the frame format (#358). The shaders size each plane from these
++ * instead of imageSize(), which reports the driver's padded allocation for a
++ * plane view of a multi-planar image (NVIDIA pads nv12/nv24 widths to a
++ * multiple of 64). Callers reserve PEL_VK_SPEC_FRAME_SIZE_COUNT entries. */
++#define PEL_VK_SPEC_FRAME_SIZE_COUNT 4
++
++static inline void pel_vk_spec_add_frame_size(VkSpecializationInfo *sl,
++                                              const FFVulkanContext *vkctx)
++{
++    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(vkctx->output_format);
++
++    SPEC_LIST_ADD(sl, 16, 32, (uint32_t)vkctx->output_width);
++    SPEC_LIST_ADD(sl, 17, 32, (uint32_t)vkctx->output_height);
++    SPEC_LIST_ADD(sl, 18, 32, (uint32_t)desc->log2_chroma_w);
++    SPEC_LIST_ADD(sl, 19, 32, (uint32_t)desc->log2_chroma_h);
++}
++
++/* Find a compute queue family and initialize an execution pool with 4 command
++ * buffers per queue. Returns 0 or a negative AVERROR. */
++static inline int pel_vk_init_compute_exec(AVFilterContext *ctx, FFVulkanContext *vkctx,
++                                           AVVulkanDeviceQueueFamily **qf, FFVkExecPool *e)
++{
++    *qf = ff_vk_qf_find(vkctx, VK_QUEUE_COMPUTE_BIT, 0);
++    if (!*qf) {
++        av_log(ctx, AV_LOG_ERROR, "Device has no compute queues!\n");
++        return AVERROR(ENOTSUP);
++    }
++    return ff_vk_exec_pool_init(vkctx, *qf, e, (*qf)->num * 4, 0, 0, 0, NULL);
++}
++
++#endif /* AVFILTER_PELORUS_VULKAN_INPUT_H */
+diff --git a/libavfilter/pelorus_vulkan_pool.h b/libavfilter/pelorus_vulkan_pool.h
+new file mode 100644
+index 0000000..a4a2a1a
+--- /dev/null
++++ b/libavfilter/pelorus_vulkan_pool.h
+@@ -0,0 +1,576 @@
++/*
++ * Copyright 2026 Lusoris
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the
++ * Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
++ * License for more details.
++ */
++
++/*
++ * Output pools for the Pelorus Vulkan filters that write new frames (issue
++ * #103, ADR-0184). `tiling=optimal` (the default) keeps FFmpeg's
++ * ff_vk_filter_config_output(): reuse the input frames context when it fits,
++ * else allocate OPTIMAL tiling. FFmpeg cannot export OPTIMAL images as
++ * DMA-BUF, so `hwmap=derive_device=vaapi` (and QSV through VAAPI) fails on
++ * them. `tiling=drm` allocates the pool with
++ * VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT and DMA-BUF export instead; the
++ * modifier rule is in pelorus_drm_modifier.h. Only Pelorus code changes:
++ * libavfilter/vulkan_filter.c and libavutil/hwcontext_vulkan.c stay stock.
++ *
++ * The pool's usage, flags and Vulkan formats are the ones FFmpeg itself picks
++ * for this device and pixel format: a throwaway OPTIMAL frames context is
++ * initialised first and read back, because vulkan_frames_init() adds usage
++ * bits (TRANSFER_DST, HOST_TRANSFER, VIDEO_ENCODE_SRC) that every listed
++ * modifier must support. VK_IMAGE_CREATE_ALIAS_BIT is dropped: ANV rejects it
++ * with tiled modifiers and FFmpeg does not depend on it. After init the pool
++ * is checked against that read-back, so a different FFmpeg rule fails loudly.
++ */
++
++#ifndef AVFILTER_PELORUS_VULKAN_POOL_H
++#define AVFILTER_PELORUS_VULKAN_POOL_H
++
++#include <inttypes.h>
++#include <string.h>
++
++#include "config.h"
++
++#include "libavutil/buffer.h"
++#include "libavutil/frame.h"
++#include "libavutil/hwcontext.h"
++#include "libavutil/hwcontext_vulkan.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++#include "libavutil/vulkan_loader.h"
++
++#include "filters.h"
++#include "pelorus_drm_modifier.h"
++#include "vulkan_filter.h"
++
++enum PelVkPoolTiling {
++    PEL_VK_POOL_OPTIMAL = 0,
++    PEL_VK_POOL_DRM = 1,
++};
++
++typedef struct PelVkPoolOpts {
++    int tiling;          /* enum PelVkPoolTiling */
++    char *drm_modifiers; /* consumer's importable modifiers, '|'-separated */
++} PelVkPoolOpts;
++
++/* AVOption rows shared by every filter that writes new frames. */
++#define PEL_VK_POOL_OPTIONS(tiling_offset, modifiers_offset, flags)                                 \
++    {"tiling",                                                                                      \
++     "output pool tiling: optimal (default, FFmpeg's pool) or drm (DRM-format-modifier pool "       \
++     "that maps to VAAPI/QSV)",                                                                     \
++     (tiling_offset),                                                                               \
++     AV_OPT_TYPE_INT,                                                                               \
++     {.i64 = PEL_VK_POOL_OPTIMAL},                                                                  \
++     PEL_VK_POOL_OPTIMAL,                                                                           \
++     PEL_VK_POOL_DRM,                                                                               \
++     (flags),                                                                                       \
++     .unit = "pel_tiling"},                                                                         \
++        {"optimal",                                                                                 \
++         "FFmpeg default: reuse the input pool or allocate OPTIMAL tiling",                         \
++         0,                                                                                         \
++         AV_OPT_TYPE_CONST,                                                                         \
++         {.i64 = PEL_VK_POOL_OPTIMAL},                                                              \
++         0,                                                                                         \
++         0,                                                                                         \
++         (flags),                                                                                   \
++         .unit = "pel_tiling"},                                                                     \
++        {"drm",                                                                                     \
++         "DRM format modifier tiling with DMA-BUF export (hwmap to VAAPI, QSV)",                    \
++         0,                                                                                         \
++         AV_OPT_TYPE_CONST,                                                                         \
++         {.i64 = PEL_VK_POOL_DRM},                                                                  \
++         0,                                                                                         \
++         0,                                                                                         \
++         (flags),                                                                                   \
++         .unit = "pel_tiling"},                                                                     \
++    {                                                                                               \
++        "drm_modifiers",                                                                            \
++            "with tiling=drm: DRM format modifiers the consumer imports, 0x hex separated by '|'; " \
++            "empty (default) = any usable modifier; 0x0 = LINEAR",                                  \
++            (modifiers_offset), AV_OPT_TYPE_STRING, {.str = NULL}, 0, 0, (flags)                    \
++    }
++
++#define PEL_VK_POOL_MAX_VIEWS 8
++
++typedef struct PelVkPoolProbe {
++    VkFormat format[AV_NUM_DATA_POINTERS]; /* per-image formats FFmpeg picked */
++    int nb_images;
++    VkImageUsageFlags usage;
++    VkImageCreateFlags flags;
++    VkFormat views[PEL_VK_POOL_MAX_VIEWS]; /* image + plane view formats */
++    uint32_t nb_views;
++    uint32_t qfs[64]; /* the image queue families hwcontext_vulkan.c uses */
++    uint32_t nb_qfs;
++    uint32_t format_planes; /* memory planes per image, no auxiliary plane */
++} PelVkPoolProbe;
++
++/* Owned by the frames context (user_opaque) because create_pnext is read on
++ * every pool allocation, which may outlive the filter. */
++typedef struct PelVkPoolChain {
++    VkImageDrmFormatModifierListCreateInfoEXT mod_list;
++    VkImageFormatListCreateInfo fmt_list;
++    uint64_t modifiers[PEL_DRM_MOD_MAX];
++    VkFormat views[PEL_VK_POOL_MAX_VIEWS];
++} PelVkPoolChain;
++
++static inline void pel_vk_pool_add_view(PelVkPoolProbe *p, VkFormat fmt)
++{
++    for (uint32_t i = 0; i < p->nb_views; i++)
++        if (p->views[i] == fmt)
++            return;
++    if (fmt != VK_FORMAT_UNDEFINED && p->nb_views < PEL_VK_POOL_MAX_VIEWS)
++        p->views[p->nb_views++] = fmt;
++}
++
++static inline void pel_vk_pool_probe_fill(PelVkPoolProbe *p, const AVVulkanFramesContext *vkfc,
++                                          const AVVulkanDeviceContext *dev, enum AVPixelFormat sw)
++{
++    const VkFormat *planes = av_vkfmt_from_pixfmt(sw);
++
++    p->nb_images = 0;
++    for (int i = 0; i < AV_NUM_DATA_POINTERS && vkfc->format[i] != VK_FORMAT_UNDEFINED; i++) {
++        p->format[i] = vkfc->format[i];
++        p->nb_images++;
++        pel_vk_pool_add_view(p, vkfc->format[i]);
++    }
++    for (int i = 0; planes && i < AV_NUM_DATA_POINTERS && planes[i] != VK_FORMAT_UNDEFINED; i++)
++        pel_vk_pool_add_view(p, planes[i]);
++    p->usage = vkfc->usage;
++    p->flags = vkfc->img_flags & ~VK_IMAGE_CREATE_ALIAS_BIT;
++    p->format_planes = p->nb_images == 1 ? (uint32_t)av_pix_fmt_count_planes(sw) : 1;
++    p->nb_qfs = 0;
++    for (int i = 0; i < dev->nb_qf && p->nb_qfs < 64; i++) {
++        int seen = 0;
++        for (uint32_t j = 0; j < p->nb_qfs; j++)
++            seen |= p->qfs[j] == (uint32_t)dev->qf[i].idx;
++        if (!seen)
++            p->qfs[p->nb_qfs++] = dev->qf[i].idx;
++    }
++}
++
++/* Read back what vulkan_frames_init() picks for an OPTIMAL pool. */
++static inline int pel_vk_pool_probe(AVFilterContext *avctx, AVBufferRef *device_ref, int w, int h,
++                                    enum AVPixelFormat sw, PelVkPoolProbe *p)
++{
++    AVBufferRef *ref = av_hwframe_ctx_alloc(device_ref);
++    AVHWFramesContext *frames;
++    AVVulkanFramesContext *vkfc;
++    int err;
++
++    if (!ref)
++        return AVERROR(ENOMEM);
++    frames = (AVHWFramesContext *)ref->data;
++    frames->format = AV_PIX_FMT_VULKAN;
++    frames->sw_format = sw;
++    frames->width = w;
++    frames->height = h;
++    vkfc = frames->hwctx;
++    vkfc->tiling = VK_IMAGE_TILING_OPTIMAL;
++    vkfc->usage =
++        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++    err = av_hwframe_ctx_init(ref);
++    if (err < 0) {
++        av_log(avctx, AV_LOG_ERROR, "tiling=drm: probing the %s pool failed\n",
++               av_get_pix_fmt_name(sw));
++        av_buffer_unref(&ref);
++        return err;
++    }
++    pel_vk_pool_probe_fill(p, vkfc, frames->device_ctx->hwctx, sw);
++    av_buffer_unref(&ref);
++    return 0;
++}
++
++/* Fill props with the driver's modifiers for fmt; returns their count. The
++ * v1 list (VkFormatFeatureFlags, 32 bits) is enough: the only feature tested
++ * is VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT. The 64-bit List2 would be needed for
++ * the *_WITHOUT_FORMAT storage features, which the filters do not rely on
++ * (their storage views always name a format). */
++static inline uint32_t pel_vk_pool_mod_list(FFVulkanContext *s, VkFormat fmt,
++                                            VkDrmFormatModifierPropertiesEXT *props)
++{
++    VkDrmFormatModifierPropertiesListEXT list = {
++        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
++        .drmFormatModifierCount = PEL_DRM_MOD_MAX,
++        .pDrmFormatModifierProperties = props,
++    };
++    VkFormatProperties2 fp = {
++        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
++        .pNext = &list,
++    };
++
++    s->vkfn.GetPhysicalDeviceFormatProperties2(s->hwctx->phys_dev, fmt, &fp);
++    return FFMIN(list.drmFormatModifierCount, PEL_DRM_MOD_MAX);
++}
++
++/* The modifier is listed for fmt with storage-image support. */
++static inline int pel_vk_pool_mod_storage(FFVulkanContext *s, VkFormat fmt, uint64_t mod)
++{
++    VkDrmFormatModifierPropertiesEXT props[PEL_DRM_MOD_MAX];
++    const uint32_t n = pel_vk_pool_mod_list(s, fmt, props);
++
++    for (uint32_t i = 0; i < n; i++)
++        if (props[i].drmFormatModifier == mod)
++            return !!(props[i].drmFormatModifierTilingFeatures &
++                      VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
++    return 0;
++}
++
++/* The exact pool image (usage, flags, view formats, DMA-BUF export, size) is
++ * supported with this modifier. */
++static inline int pel_vk_pool_mod_image(FFVulkanContext *s, const PelVkPoolProbe *p, VkFormat fmt,
++                                        uint64_t mod, int w, int h)
++{
++    VkImageFormatListCreateInfo fmt_list = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++        .viewFormatCount = p->nb_views,
++        .pViewFormats = p->views,
++    };
++    VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++        .pNext = &fmt_list,
++        .drmFormatModifier = mod,
++        .sharingMode = p->nb_qfs > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
++        .queueFamilyIndexCount = p->nb_qfs,
++        .pQueueFamilyIndices = p->qfs,
++    };
++    VkPhysicalDeviceExternalImageFormatInfo ext_info = {
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++        .pNext = &mod_info,
++        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++    };
++    VkPhysicalDeviceImageFormatInfo2 info = {
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++        .pNext = &ext_info,
++        .format = fmt,
++        .type = VK_IMAGE_TYPE_2D,
++        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++        .usage = p->usage,
++        .flags = p->flags,
++    };
++    VkExternalImageFormatProperties ext_props = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++    };
++    VkImageFormatProperties2 props = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++        .pNext = &ext_props,
++    };
++
++    if (s->vkfn.GetPhysicalDeviceImageFormatProperties2(s->hwctx->phys_dev, &info, &props) !=
++        VK_SUCCESS)
++        return 0;
++    if (!(ext_props.externalMemoryProperties.externalMemoryFeatures &
++          VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
++        return 0;
++    return props.imageFormatProperties.maxExtent.width >= (uint32_t)w &&
++           props.imageFormatProperties.maxExtent.height >= (uint32_t)h;
++}
++
++static inline int pel_vk_pool_mod_usable(FFVulkanContext *s, const PelVkPoolProbe *p,
++                                         enum AVPixelFormat sw, uint64_t mod, int w, int h)
++{
++    const VkFormat *planes = av_vkfmt_from_pixfmt(sw);
++
++    for (int i = 0; i < p->nb_images; i++)
++        if (!pel_vk_pool_mod_image(s, p, p->format[i], mod, w, h))
++            return 0;
++    for (int i = 0; planes && i < AV_NUM_DATA_POINTERS && planes[i] != VK_FORMAT_UNDEFINED; i++)
++        if (!pel_vk_pool_mod_storage(s, planes[i], mod))
++            return 0;
++    return 1;
++}
++
++static inline int pel_vk_pool_candidates(AVFilterContext *avctx, FFVulkanContext *s,
++                                         const PelVkPoolProbe *p, PelDrmModCandidate *cand)
++{
++    VkDrmFormatModifierPropertiesEXT props[PEL_DRM_MOD_MAX];
++    const uint32_t n = pel_vk_pool_mod_list(s, p->format[0], props);
++    char name[PEL_DRM_MOD_NAME_SIZE];
++
++    for (uint32_t i = 0; i < n; i++) {
++        cand[i].modifier = props[i].drmFormatModifier;
++        cand[i].mem_planes = props[i].drmFormatModifierPlaneCount;
++        cand[i].usable = pel_vk_pool_mod_usable(s, p, s->output_format, cand[i].modifier,
++                                                s->output_width, s->output_height);
++        av_log(avctx, AV_LOG_VERBOSE,
++               "tiling=drm: modifier 0x%016" PRIx64 " (%s): %" PRIu32
++               " memory plane(s), storage and export %s\n",
++               cand[i].modifier, pel_drm_mod_name(cand[i].modifier, name, sizeof(name)),
++               cand[i].mem_planes, cand[i].usable ? "supported" : "not supported");
++    }
++    return (int)n;
++}
++
++static inline void pel_vk_pool_free_chain(AVHWFramesContext *frames)
++{
++    av_freep(&frames->user_opaque);
++}
++
++static inline PelVkPoolChain *pel_vk_pool_chain(const PelVkPoolProbe *p, const PelDrmModChoice *c)
++{
++    PelVkPoolChain *chain = av_mallocz(sizeof(*chain));
++
++    if (!chain)
++        return NULL;
++    memcpy(chain->modifiers, c->modifiers, sizeof(c->modifiers[0]) * c->nb_modifiers);
++    memcpy(chain->views, p->views, sizeof(p->views[0]) * p->nb_views);
++    chain->fmt_list = (VkImageFormatListCreateInfo){
++        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++        .viewFormatCount = p->nb_views,
++        .pViewFormats = chain->views,
++    };
++    chain->mod_list = (VkImageDrmFormatModifierListCreateInfoEXT){
++        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
++        .pNext = &chain->fmt_list,
++        .drmFormatModifierCount = (uint32_t)c->nb_modifiers,
++        .pDrmFormatModifiers = chain->modifiers,
++    };
++    return chain;
++}
++
++/* The initialised pool matches the probe the modifiers were checked with. */
++static inline int pel_vk_pool_matches(const AVVulkanFramesContext *vkfc, const PelVkPoolProbe *p)
++{
++    if (vkfc->tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT || vkfc->usage != p->usage ||
++        vkfc->img_flags != p->flags)
++        return 0;
++    for (int i = 0; i < p->nb_images; i++)
++        if (vkfc->format[i] != p->format[i])
++            return 0;
++    return p->nb_images == AV_NUM_DATA_POINTERS ||
++           vkfc->format[p->nb_images] == VK_FORMAT_UNDEFINED;
++}
++
++static inline int pel_vk_pool_alloc(AVFilterContext *avctx, AVBufferRef *device_ref,
++                                    const PelVkPoolProbe *p, const PelDrmModChoice *c,
++                                    AVBufferRef **out)
++{
++    FFVulkanContext *s = avctx->priv;
++    PelVkPoolChain *chain = pel_vk_pool_chain(p, c);
++    AVBufferRef *ref = chain ? av_hwframe_ctx_alloc(device_ref) : NULL;
++    AVHWFramesContext *frames;
++    AVVulkanFramesContext *vkfc;
++    int err;
++
++    if (!ref) {
++        av_free(chain);
++        return AVERROR(ENOMEM);
++    }
++    frames = (AVHWFramesContext *)ref->data;
++    frames->format = AV_PIX_FMT_VULKAN;
++    frames->sw_format = s->output_format;
++    frames->width = s->output_width;
++    frames->height = s->output_height;
++    frames->user_opaque = chain;
++    frames->free = pel_vk_pool_free_chain;
++    vkfc = frames->hwctx;
++    vkfc->tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
++    vkfc->usage = p->usage;
++    vkfc->img_flags = p->flags;
++    vkfc->create_pnext = &chain->mod_list;
++    err = av_hwframe_ctx_init(ref);
++    if (err >= 0 && !pel_vk_pool_matches(vkfc, p)) {
++        av_log(avctx, AV_LOG_ERROR,
++               "tiling=drm: FFmpeg initialised the pool with other usage, flags or formats "
++               "than the modifiers were checked for\n");
++        err = AVERROR(EINVAL);
++    }
++    if (err < 0) {
++        av_buffer_unref(&ref);
++        return err;
++    }
++    *out = ref;
++    return 0;
++}
++
++static inline int pel_vk_pool_load(AVFilterContext *avctx, FFVulkanContext *s,
++                                   AVBufferRef *device_ref)
++{
++    const FFVulkanExtensions need = FF_VK_EXT_DRM_MODIFIER_FLAGS |
++                                    FF_VK_EXT_EXTERNAL_DMABUF_MEMORY | FF_VK_EXT_EXTERNAL_FD_MEMORY;
++    AVHWDeviceContext *dev = (AVHWDeviceContext *)device_ref->data;
++    AVVulkanDeviceContext *hw = dev->hwctx;
++    int err;
++
++    s->extensions =
++        ff_vk_extensions_to_mask(hw->enabled_dev_extensions, hw->nb_enabled_dev_extensions);
++    s->extensions |=
++        ff_vk_extensions_to_mask(hw->enabled_inst_extensions, hw->nb_enabled_inst_extensions);
++    if ((s->extensions & need) != need) {
++        av_log(avctx, AV_LOG_ERROR,
++               "tiling=drm needs VK_EXT_image_drm_format_modifier, "
++               "VK_EXT_external_memory_dma_buf and VK_KHR_external_memory_fd on the device; "
++               "refusing to allocate OPTIMAL tiling instead\n");
++        return AVERROR(ENOSYS);
++    }
++    err = ff_vk_load_functions(dev, &s->vkfn, s->extensions, 1, 1);
++    if (err < 0)
++        return err;
++    s->device = dev;
++    s->hwctx = hw;
++    return 0;
++}
++
++static inline int pel_vk_pool_choose(AVFilterContext *avctx, FFVulkanContext *s,
++                                     const PelVkPoolOpts *opts, const PelVkPoolProbe *p,
++                                     PelDrmModChoice *choice)
++{
++    PelDrmModCandidate cand[PEL_DRM_MOD_MAX];
++    uint64_t consumer[PEL_DRM_MOD_MAX];
++    const char *bad = NULL;
++    const int nb_consumer =
++        pel_drm_mod_parse_list(opts->drm_modifiers, consumer, PEL_DRM_MOD_MAX, &bad);
++    const char *fmt = av_get_pix_fmt_name(s->output_format);
++    char name[PEL_DRM_MOD_NAME_SIZE];
++    int nb_cand;
++
++    if (nb_consumer < 0) {
++        av_log(avctx, AV_LOG_ERROR,
++               "drm_modifiers: cannot parse \"%.*s\" in \"%s\": want at most %d modifiers, "
++               "0x hex or decimal, separated by '|', not DRM_FORMAT_MOD_INVALID\n",
++               bad ? (int)strcspn(bad, "| ") : 0, bad ? bad : "", opts->drm_modifiers,
++               PEL_DRM_MOD_MAX);
++        return AVERROR(EINVAL);
++    }
++    nb_cand = pel_vk_pool_candidates(avctx, s, p, cand);
++    if (pel_drm_mod_choose(cand, nb_cand, p->format_planes, consumer, nb_consumer, choice) < 0) {
++        av_log(avctx, AV_LOG_ERROR,
++               "tiling=drm: no DRM format modifier, DRM_FORMAT_MOD_LINEAR included, supports "
++               "storage images and DMA-BUF export for %s on this device; refusing to "
++               "allocate OPTIMAL tiling instead\n",
++               fmt);
++        return AVERROR(ENOSYS);
++    }
++    if (choice->linear_fallback)
++        av_log(avctx, AV_LOG_WARNING,
++               "tiling=drm: %s supports storage images and DMA-BUF export for %s; "
++               "substituting %s (0x%016" PRIx64 ")\n",
++               nb_consumer > 0 ? "no modifier in drm_modifiers" :
++                                 "no tiled DRM format modifier without auxiliary planes",
++               fmt, pel_drm_mod_name(PEL_DRM_MOD_LINEAR, name, sizeof(name)),
++               (uint64_t)PEL_DRM_MOD_LINEAR);
++    return 0;
++}
++
++/* Name the modifier the driver chose from the list, from one pool image. */
++static inline int pel_vk_pool_report(AVFilterContext *avctx, FFVulkanContext *s,
++                                     const PelDrmModChoice *choice)
++{
++    VkImageDrmFormatModifierPropertiesEXT props = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
++    };
++    AVFrame *frame = av_frame_alloc();
++    char name[PEL_DRM_MOD_NAME_SIZE];
++    int err;
++
++    if (!frame)
++        return AVERROR(ENOMEM);
++    err = av_hwframe_get_buffer(s->frames_ref, frame, 0);
++    if (err >= 0 &&
++        s->vkfn.GetImageDrmFormatModifierPropertiesEXT(
++            s->hwctx->act_dev, ((AVVkFrame *)frame->data[0])->img[0], &props) != VK_SUCCESS)
++        err = AVERROR_EXTERNAL;
++    av_frame_free(&frame);
++    if (err < 0) {
++        av_log(avctx, AV_LOG_ERROR, "tiling=drm: cannot read the pool's DRM format modifier\n");
++        return err;
++    }
++    av_log(avctx, AV_LOG_VERBOSE,
++           "tiling=drm: %s %dx%d pool uses DRM format modifier 0x%016" PRIx64
++           " (%s), chosen by the driver from %d\n",
++           av_get_pix_fmt_name(s->output_format), s->output_width, s->output_height,
++           (uint64_t)props.drmFormatModifier,
++           pel_drm_mod_name(props.drmFormatModifier, name, sizeof(name)), choice->nb_modifiers);
++    return 0;
++}
++
++static inline int pel_vk_pool_drm(AVFilterContext *avctx, FFVulkanContext *s,
++                                  const PelVkPoolOpts *opts, PelDrmModChoice *choice)
++{
++    AVBufferRef *device_ref;
++    AVBufferRef *pool = NULL;
++    PelVkPoolProbe probe = {0};
++    int err;
++
++    if (!s->input_frames_ref) {
++        av_log(avctx, AV_LOG_ERROR,
++               "tiling=drm: no input frames context to take the device from\n");
++        return AVERROR(EINVAL);
++    }
++    device_ref = ((AVHWFramesContext *)s->input_frames_ref->data)->device_ref;
++    err = pel_vk_pool_load(avctx, s, device_ref);
++    if (err >= 0)
++        err = pel_vk_pool_probe(avctx, device_ref, s->output_width, s->output_height,
++                                s->output_format, &probe);
++    if (err >= 0)
++        err = pel_vk_pool_choose(avctx, s, opts, &probe, choice);
++    if (err >= 0)
++        err = pel_vk_pool_alloc(avctx, device_ref, &probe, choice, &pool);
++    if (err < 0)
++        return err;
++    err = ff_vk_filter_init_context(avctx, s, pool, s->output_width, s->output_height,
++                                    s->output_format);
++    if (err >= 0 && (!s->frames_ref || s->frames_ref->data != pool->data)) {
++        av_log(avctx, AV_LOG_ERROR,
++               "tiling=drm: the Vulkan filter context did not take the "
++               "DRM-modifier pool; refusing OPTIMAL tiling\n");
++        err = AVERROR(EINVAL);
++    }
++    av_buffer_unref(&pool);
++    return err;
++}
++
++/* Known limits of a working DRM-modifier pool, named instead of silent. */
++static inline void pel_vk_pool_warn_limits(AVFilterContext *avctx)
++{
++#if !CONFIG_LIBDRM
++    av_log(avctx, AV_LOG_WARNING,
++           "tiling=drm: this FFmpeg is built without libdrm, so hwmap cannot map the pool to "
++           "DRM PRIME or VAAPI\n");
++#else
++    (void)avctx;
++#endif
++}
++
++/* config_props of the output pad of every Pelorus filter that writes new
++ * frames. */
++static inline int pel_vk_pool_config_output(AVFilterLink *outlink, const PelVkPoolOpts *opts)
++{
++    FilterLink *l = ff_filter_link(outlink);
++    AVFilterContext *avctx = outlink->src;
++    FFVulkanContext *s = avctx->priv;
++    PelDrmModChoice choice;
++    int err;
++
++    if (opts->tiling != PEL_VK_POOL_DRM) {
++        if (opts->drm_modifiers && *opts->drm_modifiers)
++            av_log(avctx, AV_LOG_WARNING, "drm_modifiers is ignored without tiling=drm\n");
++        return ff_vk_filter_config_output(outlink);
++    }
++    av_buffer_unref(&l->hw_frames_ctx);
++    err = pel_vk_pool_drm(avctx, s, opts, &choice);
++    if (err >= 0)
++        err = pel_vk_pool_report(avctx, s, &choice);
++    if (err < 0)
++        return err;
++    pel_vk_pool_warn_limits(avctx);
++    l->hw_frames_ctx = av_buffer_ref(s->frames_ref);
++    if (!l->hw_frames_ctx)
++        return AVERROR(ENOMEM);
++    outlink->w = s->output_width;
++    outlink->h = s->output_height;
++    return 0;
++}
++
++#endif /* AVFILTER_PELORUS_VULKAN_POOL_H */
+diff --git a/libavfilter/pelorus_vulkan_sample.h b/libavfilter/pelorus_vulkan_sample.h
+new file mode 100644
+index 0000000..c8a8912
+--- /dev/null
++++ b/libavfilter/pelorus_vulkan_sample.h
+@@ -0,0 +1,100 @@
++/*
++ * Copyright 2026 Lusoris
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the
++ * Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
++ * License for more details.
++ */
++
++#ifndef AVFILTER_PELORUS_VULKAN_SAMPLE_H
++#define AVFILTER_PELORUS_VULKAN_SAMPLE_H
++
++#include <stdint.h>
++
++#include "libavutil/pixdesc.h"
++
++typedef struct PelVkSampleDomain {
++    float scale;
++    uint32_t code_max;
++} PelVkSampleDomain;
++
++/* FF_VK_REP_FLOAT storage images normalize integer samples against their
++ * Vulkan view's storage container.  That differs from the logical sample
++ * range for LSB-aligned sub-16-bit formats.  Return the multiplier that maps a
++ * storage-image load into the format's logical [0, 1] sample domain.
++ *
++ * This helper deliberately accepts only the layouts the filter family can
++ * prove from AVPixFmtDescriptor alone: planar or single-component integer
++ * formats whose first component occupies an 8- or 16-bit storage lane.  The
++ * Vulkan views for supported semi-planar formats have the same depth/shift in
++ * both chroma components, so the first component describes every lane.  Packed,
++ * float, bitstream, palette, hardware, Bayer, malformed, or wider layouts fall
++ * back to 1.0 rather than inventing a representation rule. */
++static inline PelVkSampleDomain pel_vk_sample_domain_from_desc(const AVPixFmtDescriptor *desc)
++{
++    const AVComponentDescriptor *comp;
++    PelVkSampleDomain domain = {1.0f, 0u};
++    unsigned int container_bits;
++    unsigned int code_max;
++    unsigned int storage_max;
++    unsigned int sample_max;
++
++    if (!desc || desc->nb_components < 1 ||
++        (desc->flags & (AV_PIX_FMT_FLAG_FLOAT | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_PAL |
++                        AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_BAYER)) ||
++        (!(desc->flags & AV_PIX_FMT_FLAG_PLANAR) && desc->nb_components != 1))
++        return domain;
++
++    comp = &desc->comp[0];
++    if (comp->step == 1)
++        container_bits = 8;
++    else if (comp->step == 2)
++        container_bits = 16;
++    else
++        return domain;
++
++    if (comp->depth < 1 || comp->shift < 0 || (unsigned int)comp->depth > container_bits ||
++        (unsigned int)comp->shift >= container_bits ||
++        (unsigned int)comp->depth + (unsigned int)comp->shift > container_bits)
++        return domain;
++
++    storage_max = (1u << container_bits) - 1u;
++    code_max = (1u << (unsigned int)comp->depth) - 1u;
++    sample_max = code_max << (unsigned int)comp->shift;
++    if (sample_max == 0u)
++        return domain;
++
++    domain.scale = (float)storage_max / (float)sample_max;
++    domain.code_max = code_max;
++    return domain;
++}
++
++static inline float pel_vk_sample_scale_from_desc(const AVPixFmtDescriptor *desc)
++{
++    return pel_vk_sample_domain_from_desc(desc).scale;
++}
++
++static inline uint32_t pel_vk_sample_code_max_from_desc(const AVPixFmtDescriptor *desc)
++{
++    return pel_vk_sample_domain_from_desc(desc).code_max;
++}
++
++static inline float pel_vk_sample_scale(enum AVPixelFormat format)
++{
++    return pel_vk_sample_scale_from_desc(av_pix_fmt_desc_get(format));
++}
++
++static inline uint32_t pel_vk_sample_code_max(enum AVPixelFormat format)
++{
++    return pel_vk_sample_code_max_from_desc(av_pix_fmt_desc_get(format));
++}
++
++#endif /* AVFILTER_PELORUS_VULKAN_SAMPLE_H */
+diff --git a/libavfilter/vf_pelorus_deband_vulkan.c b/libavfilter/vf_pelorus_deband_vulkan.c
+new file mode 100644
+index 0000000..776201a
+--- /dev/null
++++ b/libavfilter/vf_pelorus_deband_vulkan.c
+@@ -0,0 +1,476 @@
++/*
++ * Copyright 2026 Lusoris
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the
++ * Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
++ * License for more details.
++ */
++
++/**
++ * @file
++ * Pelorus smart-deband, Vulkan compute (zero-copy, pre-encode).
++ *
++ * A psychovisual debander modeled on flash3kyuu_deband (f3kdb). The flat-test
++ * is the vf_deband.c algorithm (4-tap rotated reference sampling, per-plane
++ * threshold, average-or-keep) extended with TPDF/blue-noise grain injection, a
++ * local-variance detail-protection mask, and a soft blend — run entirely in
++ * VRAM so the frame never leaves the GPU on its way to a hardware encoder.
++ *
++ * Interop: when `meta=1` the filter links libpelorus and attaches a Pelorus
++ * side-data blob (AV_FRAME_DATA_SEI_UNREGISTERED, UUID-keyed) announcing that
++ * deband ran, so a downstream vmafx vf_libvmaf* can weight its score and avoid
++ * double-counting. See <pelorus/interop.h> and docs/api/interop-abi.md.
++ */
++
++#include "libavutil/buffer.h"
++#include "libavutil/frame.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++#include "pelorus_sidedata_attach.h"
++#include "pelorus_vulkan_input.h"
++#include "pelorus_vulkan_sample.h"
++#include "pelorus_vulkan_pool.h"
++#include "vulkan_filter.h"
++
++#include "filters.h"
++#include "video.h"
++
++#include <string.h>
++
++#include <pelorus/deband.h>
++#include <pelorus/interop.h>
++
++typedef struct PelorusDebandVulkanContext {
++    FFVulkanContext vkctx; /* MUST be first — generic init casts priv to this */
++
++    int initialized;
++    FFVkExecPool e;
++    AVVulkanDeviceQueueFamily *qf;
++    FFVulkanShader shd;
++
++    /* push constants — mirror the GLSL std430 block below, byte-for-byte */
++    struct {
++        float thr[4];   /* vec4  : per-plane normalized threshold        */
++        float grain[4]; /* vec4  : per-plane normalized grain amplitude  */
++        int32_t range;  /* sampling radius                               */
++        int32_t sample_mode;
++        int32_t blur_mode;
++        int32_t dither_mode;
++        float softness;
++        float detail_thr;
++        int32_t flags; /* enum pel_deband_flags                         */
++        uint32_t frame_seed;
++        float sample_scale; /* storage UNORM -> logical sample domain        */
++    } opts;
++
++    /* AVOption-backed scalar mirrors (broadcast to all planes at init) */
++    double opt_thr_y, opt_thr_c;
++    double opt_grain_y, opt_grain_c;
++    int planes; /* plane bitmask to process (const-folded into shader)   */
++    int dynamic_grain;
++    int protect_detail;
++    int meta; /* attach Pelorus interop side data                     */
++    int64_t frame_idx;
++    PelVkPoolOpts pool; /* output pool tiling (ADR-0184) */
++} PelorusDebandVulkanContext;
++
++/* The deband algorithm now lives in vulkan/pelorus_deband.comp.glsl, compiled
++ * to SPIR-V at build time and linked in here. FFmpeg 9 removed the runtime
++ * GLSL builder (GLSLC/GLSLF/GLSLD + ff_vk_shader_init), which also retires the
++ * old inline-vs-reference lockstep duplication. */
++extern const unsigned char ff_pelorus_deband_comp_spv_data[];
++extern const unsigned int ff_pelorus_deband_comp_spv_len;
++
++static void deband_add_descriptors(FFVulkanContext *vkctx, FFVulkanShader *shd, int planes)
++{
++    FFVulkanDescriptorSetBinding desc_set[] = {
++        {
++            .name = "input_images",
++            .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++            .mem_layout = ff_vk_shader_rep_fmt(vkctx->input_format, FF_VK_REP_FLOAT),
++            .mem_quali = "readonly",
++            .dimensions = 2,
++            .elems = planes,
++            .stages = VK_SHADER_STAGE_COMPUTE_BIT,
++        },
++        {
++            .name = "output_images",
++            .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
++            .mem_layout = ff_vk_shader_rep_fmt(vkctx->output_format, FF_VK_REP_FLOAT),
++            .mem_quali = "writeonly",
++            .dimensions = 2,
++            .elems = planes,
++            .stages = VK_SHADER_STAGE_COMPUTE_BIT,
++        },
++    };
++    ff_vk_shader_add_descriptor_set(vkctx, shd, desc_set, 2, 0);
++}
++
++static av_cold int init_filter(AVFilterContext *ctx)
++{
++    int err = 0;
++    int i;
++    PelorusDebandVulkanContext *s = ctx->priv;
++    FFVulkanContext *vkctx = &s->vkctx;
++    FFVulkanShader *shd = &s->shd;
++    const int planes = av_pix_fmt_count_planes(vkctx->output_format);
++    const uint32_t sample_code_max = pel_vk_sample_code_max(vkctx->output_format);
++
++    /* Broadcast luma/chroma scalars into the per-plane vec4s. */
++    s->opts.thr[0] = (float)s->opt_thr_y;
++    s->opts.grain[0] = (float)s->opt_grain_y;
++    for (i = 1; i < 4; i++) {
++        s->opts.thr[i] = (float)s->opt_thr_c;
++        s->opts.grain[i] = (float)s->opt_grain_c;
++    }
++    s->opts.flags = 0;
++    if (s->dynamic_grain)
++        s->opts.flags |= PEL_DEBAND_FLAG_DYNAMIC_GRAIN;
++    if (s->protect_detail)
++        s->opts.flags |= PEL_DEBAND_FLAG_PROTECT_DETAIL;
++    s->opts.sample_scale = pel_vk_sample_scale(vkctx->input_format);
++
++    s->qf = ff_vk_qf_find(vkctx, VK_QUEUE_COMPUTE_BIT, 0);
++    if (!s->qf) {
++        av_log(ctx, AV_LOG_ERROR, "Device has no compute queues!\n");
++        return AVERROR(ENOTSUP);
++    }
++
++    RET(ff_vk_exec_pool_init(vkctx, s->qf, &s->e, s->qf->num * 4, 0, 0, 0, NULL));
++    /* Plane count and the plane bitmask were const-folded into the generated
++     * GLSL before FFmpeg 9 unrolled the per-plane loop in C. With precompiled
++     * SPIR-V they become specialization constants instead. */
++    SPEC_LIST_CREATE(sl, 3 + PEL_VK_SPEC_FRAME_SIZE_COUNT,
++                     (3 + PEL_VK_SPEC_FRAME_SIZE_COUNT) * sizeof(uint32_t))
++    SPEC_LIST_ADD(sl, 0, 32, (uint32_t)planes);
++    SPEC_LIST_ADD(sl, 1, 32, (uint32_t)s->planes);
++    SPEC_LIST_ADD(sl, 2, 32, sample_code_max);
++    pel_vk_spec_add_frame_size(sl, vkctx);
++
++    ff_vk_shader_load(shd, VK_SHADER_STAGE_COMPUTE_BIT, sl, (uint32_t[]){32, 32, 1}, 0);
++
++    ff_vk_shader_add_push_const(shd, 0, sizeof(s->opts), VK_SHADER_STAGE_COMPUTE_BIT);
++
++    deband_add_descriptors(vkctx, shd, planes);
++
++    RET(ff_vk_shader_link(vkctx, shd, ff_pelorus_deband_comp_spv_data,
++                          ff_pelorus_deband_comp_spv_len, "main"));
++    RET(ff_vk_shader_register_exec(vkctx, &s->e, shd));
++
++    s->initialized = 1;
++
++fail:
++    return err;
++}
++
++/* Attach a Pelorus interop blob announcing deband-applied with these params.
++ * Measured per-cell banding maps are produced by vf_pelorus_analyze (a future
++ * pass); this v0.1 emission marks the section present with summary scalars so
++ * a downstream vmafx scorer can react. */
++static int attach_interop(PelorusDebandVulkanContext *s, AVFrame *out)
++{
++    PelorusSideData meta;
++    PelorusBandingSection band;
++    PelorusPackSection sec;
++
++    memset(&meta, 0, sizeof(meta));
++    meta.frame_pts = (uint64_t)out->pts;
++    meta.bit_depth = 0; /* depth/layout set by vf_pelorus_analyze; see note */
++    meta.plane_layout = PEL_LAYOUT_420;
++    meta.grid_cols = 0;
++    meta.grid_rows = 0;
++    meta.producer_id = PEL_FOURCC('P', 'L', 'R', 'S');
++
++    memset(&band, 0, sizeof(band));
++    /* Configured aggressiveness as a coarse proxy until vf_pelorus_analyze
++     * lands a measured map; documented in docs/api/interop-abi.md. */
++    band.contour_strength_mean = s->opts.thr[0];
++
++    sec.id = PEL_SEC_BANDING;
++    sec.data = &band;
++    sec.size = (uint32_t)sizeof(band);
++
++    return pel_sidedata_pack_and_attach(out, &meta, &sec, 1);
++}
++
++static int deband_run(AVFilterContext *ctx, AVFrame *out, AVFrame *in)
++{
++    int err;
++    PelorusDebandVulkanContext *s = ctx->priv;
++
++    if (!s->initialized) {
++        err = init_filter(ctx);
++        if (err < 0)
++            return err;
++    }
++
++    s->opts.frame_seed = (uint32_t)(s->frame_idx++);
++
++    err = ff_vk_filter_process_simple(&s->vkctx, &s->e, &s->shd, out, in, VK_NULL_HANDLE, 1,
++                                      &s->opts, sizeof(s->opts));
++    if (err < 0)
++        return err;
++
++    err = av_frame_copy_props(out, in);
++    if (err < 0)
++        return err;
++
++    if (s->meta) {
++        err = attach_interop(s, out);
++        if (err < 0)
++            return err;
++    }
++
++    return 0;
++}
++
++static int pelorus_deband_vulkan_filter_frame(AVFilterLink *link, AVFrame *in)
++{
++    int err;
++    AVFrame *out = NULL;
++    AVFilterContext *ctx = link->dst;
++    AVFilterLink *outlink = ctx->outputs[0];
++
++    if ((err = pel_vk_refuse_interlaced(ctx, in)) < 0) {
++        av_frame_free(&in);
++        return err;
++    }
++
++    out = ff_get_video_buffer(outlink, outlink->w, outlink->h);
++    if (!out) {
++        av_frame_free(&in);
++        return AVERROR(ENOMEM);
++    }
++
++    err = deband_run(ctx, out, in);
++    if (err < 0) {
++        av_frame_free(&in);
++        av_frame_free(&out);
++        return err;
++    }
++
++    av_frame_free(&in);
++    return ff_filter_frame(outlink, out);
++}
++
++static void pelorus_deband_vulkan_uninit(AVFilterContext *avctx)
++{
++    PelorusDebandVulkanContext *s = avctx->priv;
++    FFVulkanContext *vkctx = &s->vkctx;
++
++    ff_vk_exec_pool_free(vkctx, &s->e);
++    ff_vk_shader_free(vkctx, &s->shd);
++    ff_vk_uninit(&s->vkctx);
++    s->initialized = 0;
++}
++
++static int pelorus_deband_vulkan_config_output(AVFilterLink *outlink)
++{
++    PelorusDebandVulkanContext *s = outlink->src->priv;
++
++    return pel_vk_pool_config_output(outlink, &s->pool);
++}
++
++#define OFFSET(x) offsetof(PelorusDebandVulkanContext, x)
++#define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
++static const AVOption pelorus_deband_vulkan_options[] = {
++    {"range",
++     "reference-sampling radius in pixels",
++     OFFSET(opts.range),
++     AV_OPT_TYPE_INT,
++     {.i64 = 15},
++     1,
++     31,
++     FLAGS},
++    {"thry",
++     "luma threshold (normalized)",
++     OFFSET(opt_thr_y),
++     AV_OPT_TYPE_DOUBLE,
++     {.dbl = 0.012},
++     0.0,
++     0.25,
++     FLAGS},
++    {"thrc",
++     "chroma threshold (normalized)",
++     OFFSET(opt_thr_c),
++     AV_OPT_TYPE_DOUBLE,
++     {.dbl = 0.012},
++     0.0,
++     0.25,
++     FLAGS},
++    {"grainy",
++     "luma grain amplitude (normalized)",
++     OFFSET(opt_grain_y),
++     AV_OPT_TYPE_DOUBLE,
++     {.dbl = 0.006},
++     0.0,
++     0.4,
++     FLAGS},
++    {"grainc",
++     "chroma grain amplitude (normalized)",
++     OFFSET(opt_grain_c),
++     AV_OPT_TYPE_DOUBLE,
++     {.dbl = 0.0},
++     0.0,
++     0.4,
++     FLAGS},
++    {"softness",
++     "soft-blend transition width (0=hard switch)",
++     OFFSET(opts.softness),
++     AV_OPT_TYPE_FLOAT,
++     {.dbl = 0.5},
++     0.0,
++     1.0,
++     FLAGS},
++    {"detail",
++     "detail-mask activity threshold (normalized)",
++     OFFSET(opts.detail_thr),
++     AV_OPT_TYPE_FLOAT,
++     {.dbl = 0.06},
++     0.0,
++     0.25,
++     FLAGS},
++    {"sample",
++     "reference-tap topology",
++     OFFSET(opts.sample_mode),
++     AV_OPT_TYPE_INT,
++     {.i64 = 2},
++     1,
++     4,
++     FLAGS,
++     .unit = "sample"},
++    {"column", "2 vertical taps", 0, AV_OPT_TYPE_CONST, {.i64 = 1}, 0, 0, FLAGS, .unit = "sample"},
++    {"square", "4 rotated taps", 0, AV_OPT_TYPE_CONST, {.i64 = 2}, 0, 0, FLAGS, .unit = "sample"},
++    {"row", "2 horizontal taps", 0, AV_OPT_TYPE_CONST, {.i64 = 3}, 0, 0, FLAGS, .unit = "sample"},
++    {"square_rot",
++     "4 taps + per-frame rotation",
++     0,
++     AV_OPT_TYPE_CONST,
++     {.i64 = 4},
++     0,
++     0,
++     FLAGS,
++     .unit = "sample"},
++    {"blur",
++     "flat-test mode",
++     OFFSET(opts.blur_mode),
++     AV_OPT_TYPE_INT,
++     {.i64 = 0},
++     0,
++     1,
++     FLAGS,
++     .unit = "blur"},
++    {"average",
++     "|center-avg| < thr",
++     0,
++     AV_OPT_TYPE_CONST,
++     {.i64 = 0},
++     0,
++     0,
++     FLAGS,
++     .unit = "blur"},
++    {"allrefs",
++     "every tap within thr",
++     0,
++     AV_OPT_TYPE_CONST,
++     {.i64 = 1},
++     0,
++     0,
++     FLAGS,
++     .unit = "blur"},
++    {"dither",
++     "grain / dither mode",
++     OFFSET(opts.dither_mode),
++     AV_OPT_TYPE_INT,
++     {.i64 = 2},
++     0,
++     2,
++     FLAGS,
++     .unit = "dither"},
++    {"none", "no grain", 0, AV_OPT_TYPE_CONST, {.i64 = 0}, 0, 0, FLAGS, .unit = "dither"},
++    {"bayer8",
++     "ordered 8x8 Bayer",
++     0,
++     AV_OPT_TYPE_CONST,
++     {.i64 = 1},
++     0,
++     0,
++     FLAGS,
++     .unit = "dither"},
++    {"bluenoise", "hashed TPDF", 0, AV_OPT_TYPE_CONST, {.i64 = 2}, 0, 0, FLAGS, .unit = "dither"},
++    {"dynamic",
++     "re-seed grain each frame",
++     OFFSET(dynamic_grain),
++     AV_OPT_TYPE_BOOL,
++     {.i64 = 1},
++     0,
++     1,
++     FLAGS},
++    {"protect",
++     "gate debanding off textured regions",
++     OFFSET(protect_detail),
++     AV_OPT_TYPE_BOOL,
++     {.i64 = 1},
++     0,
++     1,
++     FLAGS},
++    {"planes",
++     "planes to process (bitmask)",
++     OFFSET(planes),
++     AV_OPT_TYPE_INT,
++     {.i64 = 0xF},
++     0,
++     0xF,
++     FLAGS},
++    {"meta",
++     "attach Pelorus interop side data",
++     OFFSET(meta),
++     AV_OPT_TYPE_BOOL,
++     {.i64 = 0},
++     0,
++     1,
++     FLAGS},
++    PEL_VK_POOL_OPTIONS(OFFSET(pool.tiling), OFFSET(pool.drm_modifiers), FLAGS),
++    {NULL}};
++
++AVFILTER_DEFINE_CLASS(pelorus_deband_vulkan);
++
++static const AVFilterPad pelorus_deband_vulkan_inputs[] = {
++    {
++        .name = "default",
++        .type = AVMEDIA_TYPE_VIDEO,
++        .filter_frame = &pelorus_deband_vulkan_filter_frame,
++        .config_props = &pel_vk_config_input_yuv,
++    },
++};
++
++static const AVFilterPad pelorus_deband_vulkan_outputs[] = {
++    {
++        .name = "default",
++        .type = AVMEDIA_TYPE_VIDEO,
++        .config_props = &pelorus_deband_vulkan_config_output,
++    },
++};
++
++const FFFilter ff_vf_pelorus_deband_vulkan = {
++    .p.name = "pelorus_deband_vulkan",
++    .p.description = NULL_IF_CONFIG_SMALL("Pelorus smart deband (Vulkan)"),
++    .p.priv_class = &pelorus_deband_vulkan_class,
++    .p.flags = AVFILTER_FLAG_HWDEVICE,
++    .priv_size = sizeof(PelorusDebandVulkanContext),
++    .init = &ff_vk_filter_init,
++    .uninit = &pelorus_deband_vulkan_uninit,
++    FILTER_INPUTS(pelorus_deband_vulkan_inputs),
++    FILTER_OUTPUTS(pelorus_deband_vulkan_outputs),
++    FILTER_SINGLE_PIXFMT(AV_PIX_FMT_VULKAN),
++    .flags_internal = FF_FILTER_FLAG_HWFRAME_AWARE,
++};
+diff --git a/libavfilter/vulkan/Makefile b/libavfilter/vulkan/Makefile
+index 5fe5056..d959e40 100644
+--- a/libavfilter/vulkan/Makefile
++++ b/libavfilter/vulkan/Makefile
+@@ -25,3 +25,4 @@ OBJS-$(CONFIG_NLMEANS_VULKAN_FILTER) += vulkan/nlmeans_horizontal.comp.spv.o \
+                                         vulkan/nlmeans_vertical.comp.spv.o \
+                                         vulkan/nlmeans_weights.comp.spv.o \
+                                         vulkan/nlmeans_denoise.comp.spv.o
++OBJS-$(CONFIG_PELORUS_DEBAND_VULKAN_FILTER) += vulkan/pelorus_deband.comp.spv.o
+diff --git a/libavfilter/vulkan/pelorus_deband.comp.glsl b/libavfilter/vulkan/pelorus_deband.comp.glsl
+new file mode 100644
+index 0000000..ec0ba99
+--- /dev/null
++++ b/libavfilter/vulkan/pelorus_deband.comp.glsl
+@@ -0,0 +1,204 @@
++/*
++ * Copyright 2026 Lusoris
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify it under
++ * the terms of the GNU Lesser General Public License as published by the
++ * Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful, but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
++ * License for more details.
++ */
++
++/*
++ * Pelorus smart-deband (f3kdb-style) compute shader.
++ *
++ * Single source of truth for the deband algorithm. Before FFmpeg 9 this text
++ * lived twice: as an inline-GLSL string built at runtime inside
++ * vf_pelorus_deband_vulkan.c, and as a standalone reference .comp. FFmpeg 9
++ * removed the runtime GLSL builder (GLSLC/GLSLF/GLSLD and ff_vk_shader_init),
++ * so the shader is now compiled to SPIR-V at build time and linked in — which
++ * retires that duplication and the whole class of lockstep-drift defects.
++ */
++
++#pragma shader_stage(compute)
++
++#extension GL_EXT_shader_image_load_formatted : require
++#extension GL_EXT_nonuniform_qualifier : require
++
++/* Workgroup-size IDs 253/254/255 are reserved by ff_vk_shader_load(). */
++layout (local_size_x_id = 253, local_size_y_id = 254, local_size_z_id = 255) in;
++
++/* Const-folded by the C side via SPEC_LIST_ADD(). `planes` is the plane count;
++ * `plane_mask` is the AVOption `planes` bitmask selecting which get debanded
++ * (the rest are copied through). Both were C-unrolled loop bounds before. */
++layout (constant_id = 0) const uint planes     = 0;
++layout (constant_id = 1) const uint plane_mask = 0xf;
++layout (constant_id = 2) const uint sample_code_max = 0;
++
++/* Frame size from the host (#358): imageSize() of a plane view of a
++ * multi-planar image may report the driver's padded allocation (NVIDIA pads
++ * nv12/nv24 widths to a multiple of 64), so bounds and edge clamps use these.
++ * IDs 16-19 are the same in every Pelorus shader. */
++layout (constant_id = 16) const int pel_frame_w        = 1;
++layout (constant_id = 17) const int pel_frame_h        = 1;
++layout (constant_id = 18) const int pel_chroma_shift_w = 0;
++layout (constant_id = 19) const int pel_chroma_shift_h = 0;
++
++/* Planes 1 and 2 are chroma (one interleaved plane when semi-planar), rounded
++ * up as AV_CEIL_RSHIFT does; luma, alpha and packed RGBA are full size. */
++ivec2 pel_plane_size(uint plane)
++{
++    if (plane == 1u || plane == 2u)
++        return ivec2((pel_frame_w + (1 << pel_chroma_shift_w) - 1) >> pel_chroma_shift_w,
++                     (pel_frame_h + (1 << pel_chroma_shift_h) - 1) >> pel_chroma_shift_h);
++    return ivec2(pel_frame_w, pel_frame_h);
++}
++
++layout (push_constant, std430) uniform pushConstants {
++    vec4  thr;
++    vec4  grain;
++    int   range;
++    int   sample_mode;
++    int   blur_mode;
++    int   dither_mode;
++    float softness;
++    float detail_thr;
++    int   flags;
++    uint  frame_seed;
++    float sample_scale;
++};
++
++layout (set = 0, binding = 0) uniform readonly  image2D input_images[];
++layout (set = 0, binding = 1) uniform writeonly image2D output_images[];
++
++vec4 pel_to_sample(vec4 value) {
++    return value * sample_scale;
++}
++vec4 pel_to_storage(vec4 value) {
++    if (sample_code_max == 0u)
++        return value / sample_scale;
++    const float code_max = float(sample_code_max);
++    return round(clamp(value, vec4(0.0), vec4(1.0)) * code_max) /
++           code_max / sample_scale;
++}
++
++float frand(vec2 p) {
++    return fract(sin(p.x * 12.9898 + p.y * 78.233) * 43758.545);
++}
++float hash3(ivec2 p, uint s) {
++    uint h = uint(p.x) * 73856093u ^ uint(p.y) * 19349663u ^ s * 83492791u;
++    h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
++    return float(h & 0x00FFFFFFu) / float(0x01000000u);
++}
++float urand(ivec2 p, uint s, int salt) {
++    return hash3(p + ivec2(salt * 101, salt * 131), s + uint(salt) * 2654435761u);
++}
++float tpdf(ivec2 p, uint s, int salt) {
++    return urand(p, s, salt) + urand(p, s, salt + 57) - 1.0;
++}
++float bayer8(ivec2 p) {
++    int x = p.x & 7; int y = p.y & 7; int v = 0;
++    /* Canonical recursive Bayer: coordinate bits LSB-first, so the finest
++     * level supplies the most significant bits of the threshold. */
++    for (int b = 0; b < 3; b++) {
++        v = (v << 2) | ((((x >> b) & 1) ^ ((y >> b) & 1)) << 1) | ((y >> b) & 1);
++    }
++    return float(v) / 64.0;
++}
++vec4 pel_fetch(int idx, ivec2 p, ivec2 sz) {
++    return pel_to_sample(imageLoad(input_images[idx],
++                                   clamp(p, ivec2(0), sz - ivec2(1))));
++}
++void deband(const ivec2 pos, const int idx, float thr_p, float grain_p) {
++    const float TWO_PI = 6.28318530718;
++    const float GOLDEN = 2.39996322973;
++    ivec2 sz = pel_plane_size(uint(idx));
++    vec4 S = pel_to_sample(imageLoad(input_images[idx], pos));
++    bool dynG = (flags & 1) != 0;
++    bool protectD = (flags & 2) != 0;
++    float r = dynG ? hash3(pos, frame_seed) : frand(vec2(pos));
++    float dir = r * TWO_PI;
++    if (sample_mode == 4) dir += float(frame_seed) * GOLDEN;
++    float dist = r * float(range);
++    ivec2 off = ivec2(round(cos(dir) * dist), round(sin(dir) * dist));
++    /* Keep each mirrored tap pair inside the plane. A clamped tap repeats the
++     * edge row, which shifts the average of a gradient towards the interior
++     * and flattens the border band (issue #283). */
++    ivec2 edge = min(pos, sz - ivec2(1) - pos);
++    off = sign(off) * min(abs(off), edge);
++    vec4 r0; vec4 r1; vec4 r2; vec4 r3; vec4 avg; int N;
++    if (sample_mode == 1) {
++        r0 = pel_fetch(idx, pos + ivec2(0, off.y), sz);
++        r1 = pel_fetch(idx, pos - ivec2(0, off.y), sz);
++        avg = (r0 + r1) * 0.5; N = 2;
++    } else if (sample_mode == 3) {
++        r0 = pel_fetch(idx, pos + ivec2(off.x, 0), sz);
++        r1 = pel_fetch(idx, pos - ivec2(off.x, 0), sz);
++        avg = (r0 + r1) * 0.5; N = 2;
++    } else {
++        r0 = pel_fetch(idx, pos + ivec2( off.x,  off.y), sz);
++        r1 = pel_fetch(idx, pos + ivec2( off.x, -off.y), sz);
++        r2 = pel_fetch(idx, pos + ivec2(-off.x, -off.y), sz);
++        r3 = pel_fetch(idx, pos + ivec2(-off.x,  off.y), sz);
++        avg = (r0 + r1 + r2 + r3) * 0.25; N = 4;
++    }
++    vec4 thr_v = vec4(thr_p);
++    vec4 d = abs(S - avg);
++    vec4 maxd = (N == 4) ? max(max(abs(S - r0), abs(S - r1)),
++                                max(abs(S - r2), abs(S - r3)))
++                         : max(abs(S - r0), abs(S - r1));
++    vec4 w;
++    if (blur_mode == 0 && softness > 0.0) {
++        w = smoothstep(vec4(0.0), vec4(1.0),
++                       clamp(1.0 - d / max(thr_v, vec4(1e-6)), 0.0, 1.0));
++    } else if (blur_mode == 0) {
++        w = vec4(lessThan(d, thr_v));
++    } else {
++        w = vec4(lessThan(maxd, thr_v));
++    }
++    if (protectD) {
++        float cnt = float(N + 1);
++        vec4 mean = (S + r0 + r1 + ((N == 4) ? (r2 + r3) : vec4(0.0))) / cnt;
++        vec4 acc = (S - mean) * (S - mean)
++                 + (r0 - mean) * (r0 - mean) + (r1 - mean) * (r1 - mean);
++        if (N == 4) acc += (r2 - mean) * (r2 - mean) + (r3 - mean) * (r3 - mean);
++        vec4 activity = sqrt(acc / cnt);
++        vec4 protect = smoothstep(vec4(detail_thr), vec4(detail_thr * 2.0), activity);
++        w *= (vec4(1.0) - protect);
++    }
++    vec4 base = mix(S, avg, w);
++    if (dither_mode != 0 && grain_p > 0.0) {
++        float n = (dither_mode == 1) ? (bayer8(pos) - 0.5) * 2.0
++                                     : tpdf(pos, dynG ? frame_seed : 0u, idx);
++        /* Dither only where a tap sees a code step: noise on a flat area
++         * hides no band and costs the encoder bits (issue #283). */
++        vec4 stepped = vec4(greaterThan(maxd, vec4(0.0)));
++        base += vec4(n * grain_p) * mix(vec4(0.25), vec4(1.0), w) * stepped;
++    }
++    imageStore(output_images[idx], pos,
++               pel_to_storage(clamp(base, vec4(0.0), vec4(1.0))));
++}
++
++void main()
++{
++    const ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
++
++    /* Each plane is bounds-checked on its own: a position outside a subsampled
++     * chroma plane must not end the invocation, because a later full-size plane
++     * (yuva420p alpha) still has to be written or copied (BUG-007/BUG-008). */
++    for (uint i = 0; i < planes; i++) {
++        const ivec2 size = pel_plane_size(i);
++        if (!all(lessThan(pos, size)))
++            continue;
++
++        if ((plane_mask & (1u << i)) != 0u)
++            deband(pos, int(i), thr[i], grain[i]);
++        else
++            imageStore(output_images[i], pos, imageLoad(input_images[i], pos));
++    }
++}

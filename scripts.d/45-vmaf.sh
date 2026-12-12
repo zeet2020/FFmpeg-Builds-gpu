@@ -1,16 +1,15 @@
 #!/bin/bash
 
-SCRIPT_REPO="https://github.com/Netflix/vmaf.git"
-SCRIPT_COMMIT="cf677baaa039723876fff8c2677164f25102e684"
+# VMAFx: libvmafx (vmafx filters) plus a libvmaf-compatible library (libvmaf filter).
+# CPU engine only: the SYCL/CUDA/HIP backends need vendor compilers this toolchain lacks.
+SCRIPT_REPO="https://github.com/VMAFx/vmafx.git"
+SCRIPT_COMMIT="ca02ef2879d862958cc00b7ee45bac36c39faa71"
 
 ffbuild_enabled() {
     return 0
 }
 
 ffbuild_dockerbuild() {
-    # Kill build of unused and broken tools
-    echo > libvmaf/tools/meson.build
-
     mkdir build && cd build
 
     local myconf=(
@@ -20,18 +19,19 @@ ffbuild_dockerbuild() {
         -Dbuilt_in_models=true
         -Denable_tests=false
         -Denable_docs=false
+        -Denable_tools=false
         -Denable_float=true
+        -Denable_zimg=false
+        -Denable_dnn=disabled
+        -Denable_metal=disabled
+        -Denable_mcp_sse=disabled
+        -Dcmake_package=disabled
     )
 
     if [[ $TARGET == *32 ]]; then
         myconf+=(
             -Denable_avx512=false
             -Denable_asm=false
-        )
-    else
-        myconf+=(
-            -Denable_avx512=true
-            -Denable_asm=true
         )
     fi
 
@@ -44,16 +44,17 @@ ffbuild_dockerbuild() {
         return -1
     fi
 
-    meson "${myconf[@]}" ../libvmaf || cat meson-logs/meson-log.txt
+    meson setup "${myconf[@]}" ../core || { cat meson-logs/meson-log.txt; return 1; }
     ninja -j"$(nproc)"
     DESTDIR="$FFBUILD_DESTDIR" ninja install
 
-    sed -i 's/Libs.private:/Libs.private: -lstdc++/; t; $ a Libs.private: -lstdc++' "$FFBUILD_DESTPREFIX"/lib/pkgconfig/libvmaf.pc
+    for pc in libvmafx libvmaf; do
+        sed -i 's/Libs.private:/Libs.private: -lstdc++/; t; $ a Libs.private: -lstdc++' "$FFBUILD_DESTPREFIX"/lib/pkgconfig/$pc.pc
+    done
 }
 
 ffbuild_configure() {
-    (( $(ffbuild_ffver) >= 501 )) || return 0
-    echo --enable-libvmaf
+    echo --enable-libvmaf --enable-libvmafx
 }
 
 ffbuild_unconfigure() {

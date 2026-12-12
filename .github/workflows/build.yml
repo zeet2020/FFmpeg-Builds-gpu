@@ -57,8 +57,6 @@ jobs:
         include:
           - runner: ubuntu-latest
             arch: x86
-          - runner: ubuntu-26.04-arm
-            arch: arm
     runs-on: ${{ matrix.runner }}
     env:
       ARCH: ${{ matrix.arch }}
@@ -282,7 +280,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [win64,linux64]
-        variant: [gpl]
+        variant: [gpl 9.0]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -385,7 +383,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [win64,linux64]
-        variant: [gpl]
+        variant: [gpl 9.0]
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -444,6 +442,16 @@ jobs:
           gh release create "$TAGNAME" --target "master" --title "$NAME" --notes-file release_body.md artifacts/*.{zip,tar.xz} artifacts/checksums.*
           echo "tag_name=${TAGNAME}" >> $GITHUB_OUTPUT
           echo "rel_date=${RELDATE}" >> $GITHUB_OUTPUT
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Attach rigaya QSVEncC and NVEncC
+        run: |
+          set -xe
+          mkdir rigaya
+          for repo in rigaya/QSVEnc rigaya/NVEnc; do
+            gh release download -R "$repo" -D rigaya -p '*_x64.7z' -p '*_amd64.deb'
+          done
+          gh release upload "${{ steps.create_release.outputs.tag_name }}" rigaya/*
         env:
           GITHUB_TOKEN: ${{ github.token }}
       - name: Update Latest
