@@ -10,6 +10,18 @@ ffbuild_enabled() {
 }
 
 ffbuild_dockerbuild() {
+    # The sysroot's kernel headers predate Linux 6.0's dma-buf sync file ioctls.
+    local f
+    for f in $(grep -rl '#include <linux/dma-buf.h>' core/src); do
+        sed -i '/#include <linux\/dma-buf.h>/a\
+#ifndef DMA_BUF_IOCTL_EXPORT_SYNC_FILE\
+struct dma_buf_export_sync_file { __u32 flags; __s32 fd; };\
+struct dma_buf_import_sync_file { __u32 flags; __s32 fd; };\
+#define DMA_BUF_IOCTL_EXPORT_SYNC_FILE _IOWR(DMA_BUF_BASE, 2, struct dma_buf_export_sync_file)\
+#define DMA_BUF_IOCTL_IMPORT_SYNC_FILE _IOW(DMA_BUF_BASE, 3, struct dma_buf_import_sync_file)\
+#endif' "$f"
+    done
+
     mkdir build && cd build
 
     local myconf=(
